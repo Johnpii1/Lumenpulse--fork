@@ -150,3 +150,14 @@ pub struct MilestoneApprovedByVoteEvent {
     pub project_id: u64,
     pub milestone_id: u32,
 }
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GaslessDepositEvent {
+    #[topic]
+    pub user: Address,
+    #[topic]
+    pub project_id: u64,
+    pub amount: i128,
+    pub consumed_nonce: u64,
+}

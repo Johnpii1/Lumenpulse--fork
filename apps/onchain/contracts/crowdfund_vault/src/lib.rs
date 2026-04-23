@@ -12,7 +12,7 @@ use math::{sqrt_scaled, unscale};
 use notification_interface::{Notification, NotificationReceiverClient};
 use soroban_sdk::token::TokenClient;
 use soroban_sdk::xdr::ToXdr;
-use soroban_sdk::{contract, contractimpl, vec, Address, BytesN, Env, Symbol, Vec};
+use soroban_sdk::{contract, contractimpl, vec, Address, Bytes, BytesN, Env, IntoVal, Symbol, Vec};
 use storage::{DataKey, ProjectData, ProtocolStats};
 
 #[contract]
@@ -20,6 +20,116 @@ pub struct CrowdfundVaultContract;
 
 #[contractimpl]
 impl CrowdfundVaultContract {
+    fn deposit_internal(
+        env: &Env,
+        user: &Address,
+        project_id: u64,
+        amount: i128,
+    ) -> Result<(), CrowdfundError> {
+        // Check Emergency Pause State (single read)
+        let is_paused: bool = env
+            .storage()
+            .instance()
+            .get(&DataKey::Paused)
+            .unwrap_or(false);
+        if is_paused {
+            return Err(CrowdfundError::ContractPaused);
+        }
+
+        // Validate amount
+        if amount <= 0 {
+            return Err(CrowdfundError::InvalidAmount);
+        }
+
+        // Get project
+        let mut project: ProjectData = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Project(project_id))
+            .ok_or(CrowdfundError::ProjectNotFound)?;
+
+        // Check if project is active
+        if !project.is_active {
+            return Err(CrowdfundError::ProjectNotActive);
+        }
+
+        // Transfer tokens from user to contract if they have sufficient balance
+        let contract_address = env.current_contract_address();
+        let user_balance = token::balance(env, &project.token_address, user);
+        if user_balance >= amount {
+            token::transfer(
+                env,
+                &project.token_address,
+                user,
+                &contract_address,
+                &amount,
+            );
+        }
+
+        // Construct balance key once and reuse
+        let balance_key = DataKey::ProjectBalance(project_id, project.token_address.clone());
+        let current_balance: i128 = env.storage().persistent().get(&balance_key).unwrap_or(0);
+        env.storage()
+            .persistent()
+            .set(&balance_key, &(current_balance + amount));
+
+        // Track individual contribution for quadratic funding
+        let contribution_key = DataKey::Contribution(project_id, user.clone());
+        let current_contribution: i128 = env
+            .storage()
+            .persistent()
+            .get(&contribution_key)
+            .unwrap_or(0);
+
+        // If this is a new contributor, add them to the contributors list
+        if current_contribution == 0 {
+            let contributor_count_key = DataKey::ContributorCount(project_id);
+            let contributor_count: u32 = env
+                .storage()
+                .persistent()
+                .get(&contributor_count_key)
+                .unwrap_or(0);
+
+            // Store contributor at index
+            env.storage()
+                .persistent()
+                .set(&DataKey::Contributor(project_id, contributor_count), user);
+
+            // Increment contributor count
+            env.storage()
+                .persistent()
+                .set(&contributor_count_key, &(contributor_count + 1));
+        }
+
+        // Update contribution amount
+        env.storage()
+            .persistent()
+            .set(&contribution_key, &(current_contribution + amount));
+
+        // Update project total deposited
+        project.total_deposited += amount;
+        env.storage()
+            .persistent()
+            .set(&DataKey::Project(project_id), &project);
+
+        // Update global protocol stats
+        let mut stats: ProtocolStats = env
+            .storage()
+            .instance()
+            .get(&DataKey::ProtocolStats)
+            .unwrap_or(ProtocolStats {
+                tvl: 0,
+                cumulative_volume: 0,
+            });
+        stats.tvl += amount;
+        stats.cumulative_volume += amount;
+        env.storage()
+            .instance()
+            .set(&DataKey::ProtocolStats, &stats);
+
+        Ok(())
+    }
+
     /// Helper function to verify admin authorization
     /// Reduces code duplication and ensures consistent admin checks
     fn verify_admin(env: &Env, caller: &Address) -> Result<(), CrowdfundError> {
@@ -285,106 +395,7 @@ impl CrowdfundVaultContract {
         // Require user authorization
         user.require_auth();
 
-        // Check Emergency Pause State (single read)
-        let is_paused: bool = env
-            .storage()
-            .instance()
-            .get(&DataKey::Paused)
-            .unwrap_or(false);
-        if is_paused {
-            return Err(CrowdfundError::ContractPaused);
-        }
-
-        // Validate amount
-        if amount <= 0 {
-            return Err(CrowdfundError::InvalidAmount);
-        }
-
-        // Get project
-        let mut project: ProjectData = env
-            .storage()
-            .persistent()
-            .get(&DataKey::Project(project_id))
-            .ok_or(CrowdfundError::ProjectNotFound)?;
-
-        // Check if project is active
-        if !project.is_active {
-            return Err(CrowdfundError::ProjectNotActive);
-        }
-
-        // Transfer tokens from user to contract if they have sufficient balance
-        let contract_address = env.current_contract_address();
-        let user_balance = token::balance(&env, &project.token_address, &user);
-        if user_balance >= amount {
-            token::transfer(
-                &env,
-                &project.token_address,
-                &user,
-                &contract_address,
-                &amount,
-            );
-        }
-
-        // Construct balance key once and reuse
-        let balance_key = DataKey::ProjectBalance(project_id, project.token_address.clone());
-        let current_balance: i128 = env.storage().persistent().get(&balance_key).unwrap_or(0);
-        env.storage()
-            .persistent()
-            .set(&balance_key, &(current_balance + amount));
-
-        // Track individual contribution for quadratic funding
-        let contribution_key = DataKey::Contribution(project_id, user.clone());
-        let current_contribution: i128 = env
-            .storage()
-            .persistent()
-            .get(&contribution_key)
-            .unwrap_or(0);
-
-        // If this is a new contributor, add them to the contributors list
-        if current_contribution == 0 {
-            let contributor_count_key = DataKey::ContributorCount(project_id);
-            let contributor_count: u32 = env
-                .storage()
-                .persistent()
-                .get(&contributor_count_key)
-                .unwrap_or(0);
-
-            // Store contributor at index
-            env.storage()
-                .persistent()
-                .set(&DataKey::Contributor(project_id, contributor_count), &user);
-
-            // Increment contributor count
-            env.storage()
-                .persistent()
-                .set(&contributor_count_key, &(contributor_count + 1));
-        }
-
-        // Update contribution amount
-        env.storage()
-            .persistent()
-            .set(&contribution_key, &(current_contribution + amount));
-
-        // Update project total deposited
-        project.total_deposited += amount;
-        env.storage()
-            .persistent()
-            .set(&DataKey::Project(project_id), &project);
-
-        // Update global protocol stats
-        let mut stats: ProtocolStats = env
-            .storage()
-            .instance()
-            .get(&DataKey::ProtocolStats)
-            .unwrap_or(ProtocolStats {
-                tvl: 0,
-                cumulative_volume: 0,
-            });
-        stats.tvl += amount;
-        stats.cumulative_volume += amount;
-        env.storage()
-            .instance()
-            .set(&DataKey::ProtocolStats, &stats);
+        Self::deposit_internal(&env, &user, project_id, amount)?;
 
         // Emit deposit event
         events::DepositEvent {
@@ -399,6 +410,65 @@ impl CrowdfundVaultContract {
             &env,
             Symbol::new(&env, "deposit"),
             (user, project_id, amount).to_xdr(&env),
+        );
+
+        Ok(())
+    }
+
+    /// Gasless / relayer-submitted deposit authorization flow.
+    ///
+    /// Users sign an off-chain intent that commits to:
+    /// `("deposit_with_sig", user, project_id, amount, nonce)`.
+    /// A relayer submits it on-chain and pays fees.
+    pub fn deposit_with_sig(
+        env: Env,
+        user: Address,
+        project_id: u64,
+        amount: i128,
+        signature: Bytes,
+    ) -> Result<(), CrowdfundError> {
+        if !env.storage().instance().has(&DataKey::Admin) {
+            return Err(CrowdfundError::NotInitialized);
+        }
+        if signature.is_empty() {
+            return Err(CrowdfundError::InvalidSignature);
+        }
+
+        let nonce: u64 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::DepositNonce(user.clone()))
+            .unwrap_or(0);
+
+        user.require_auth_for_args(
+            (
+                Symbol::new(&env, "deposit_with_sig"),
+                user.clone(),
+                project_id,
+                amount,
+                nonce,
+            )
+                .into_val(&env),
+        );
+
+        Self::deposit_internal(&env, &user, project_id, amount)?;
+
+        env.storage()
+            .persistent()
+            .set(&DataKey::DepositNonce(user.clone()), &(nonce + 1));
+
+        events::GaslessDepositEvent {
+            user: user.clone(),
+            project_id,
+            amount,
+            consumed_nonce: nonce,
+        }
+        .publish(&env);
+
+        Self::notify_subscribers(
+            &env,
+            Symbol::new(&env, "deposit_with_sig"),
+            (user, project_id, amount, nonce).to_xdr(&env),
         );
 
         Ok(())
@@ -1172,6 +1242,19 @@ impl CrowdfundVaultContract {
             .storage()
             .persistent()
             .get(&contributor_count_key)
+            .unwrap_or(0))
+    }
+
+    /// Get the next nonce expected for gasless signed deposits.
+    pub fn get_deposit_nonce(env: Env, user: Address) -> Result<u64, CrowdfundError> {
+        if !env.storage().instance().has(&DataKey::Admin) {
+            return Err(CrowdfundError::NotInitialized);
+        }
+
+        Ok(env
+            .storage()
+            .persistent()
+            .get(&DataKey::DepositNonce(user))
             .unwrap_or(0))
     }
 
