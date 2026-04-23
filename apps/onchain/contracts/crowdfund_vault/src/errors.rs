@@ -25,4 +25,6 @@ pub enum CrowdfundError {
     AlreadyVoted = 19,
     InsufficientContributionToVote = 20,
     MilestoneAlreadyApproved = 21,
+    InvalidSignature = 22,
+    InvalidNonce = 23,
 }

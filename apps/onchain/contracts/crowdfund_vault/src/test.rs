@@ -4,7 +4,7 @@ use soroban_sdk::{
     symbol_short,
     testutils::{Address as _, Events, Ledger},
     token::{StellarAssetClient, TokenClient},
-    Address, Env,
+    Address, Bytes, Env,
 };
 fn create_token_contract<'a>(
     env: &Env,
@@ -171,6 +171,49 @@ fn test_deposit_invalid_amount() {
     // Try to deposit zero
     let result = client.try_deposit(&user, &project_id, &0);
     assert_eq!(result, Err(Ok(CrowdfundError::InvalidAmount)));
+}
+
+#[test]
+fn test_deposit_with_sig() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (client, admin, owner, user, token_client) = setup_test(&env);
+
+    client.initialize(&admin);
+    let project_id = client.create_project(
+        &owner,
+        &symbol_short!("TestProj"),
+        &1_000_000,
+        &token_client.address,
+    );
+
+    let signature = Bytes::from_slice(&env, &[7u8; 64]);
+    client.deposit_with_sig(&user, &project_id, &250_000, &signature);
+
+    assert_eq!(client.get_balance(&project_id), 250_000);
+    assert_eq!(client.get_deposit_nonce(&user), 1);
+}
+
+#[test]
+fn test_deposit_with_sig_rejects_empty_signature() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (client, admin, owner, user, token_client) = setup_test(&env);
+
+    client.initialize(&admin);
+    let project_id = client.create_project(
+        &owner,
+        &symbol_short!("TestProj"),
+        &1_000_000,
+        &token_client.address,
+    );
+
+    let empty_signature = Bytes::new(&env);
+    let result = client.try_deposit_with_sig(&user, &project_id, &100_000, &empty_signature);
+    assert_eq!(result, Err(Ok(CrowdfundError::InvalidSignature)));
+    assert_eq!(client.get_deposit_nonce(&user), 0);
 }
 
 #[test]
